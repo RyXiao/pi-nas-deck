@@ -244,3 +244,45 @@ docker logs pi-nas-deck | grep -A2 密码
 - 本程序仅在局域网使用，**不要**在路由器上做端口映射暴露公网
 - 容器内的 agent 可以执行命令、读写 `/workspace` 下的文件，管理密码是唯一防线，请设置强密码
 - API Key 存在 `pnd-data` 卷里，备份该卷时注意保密
+
+## 用网页终端管理其他容器（可选）
+
+默认状态下网页终端（侧栏 ⌨）**只能操作容器内部**：没有 docker 命令，也看不到
+`/volume1/docker`。想在出差时用网页直接更新别的容器（如「单词大作战」），
+需要额外挂载，用仓库自带的覆盖文件即可：
+
+```bash
+cd /volume1/docker/pi-nas-deck
+docker compose -f docker-compose.yml -f docker-compose.socket.yml up -d --force-recreate
+```
+
+`docker-compose.socket.yml` 挂载了两样东西：
+
+| 宿主路径 | 容器内 | 作用 |
+|---|---|---|
+| `/var/run/docker.sock` | 同名 | 让终端能指挥宿主机 docker |
+| `/volume1/Docker` | **同路径** | 看得到部署目录与新上传的包 |
+
+> ⚠️ 第二个挂载必须**内外路径完全一致**。若改成 `/host-docker` 之类，
+> 其他项目的 compose 文件里的相对挂载（`./data:/app/data`）会被解析成容器内路径，
+> 守护进程按宿主机路径找不到，会凭空创建错误目录。
+
+启用后网页终端可执行（无需 SSH）：
+
+```bash
+docker ps                          # 看所有容器
+docker logs --tail 50 单词大作战     # 看日志
+docker restart 单词大作战            # 重启
+cd /volume1/Docker/单词大作战 && docker compose up -d --build   # 解包新代码后重建
+```
+
+⚠️ **两个硬限制**：
+
+1. **挂 docker.sock = 宿主机 root 权限**（能启特权容器、读写宿主任意文件）。
+   仅建议在单用户 + 强密码 + 内网环境启用；不放心就别挂，改用 SSH。
+2. **不能升级 PiNasDeck 自己**。容器杀掉自己后命令行也随之终止，会留下半启动状态；
+   升级 PiNasDeck 本体必须由宿主机执行 `upgrade.sh`（或用手机 SSH 客户端）。
+   管理**其他**容器没有这个问题。
+
+验证是否生效：打开终端，顶部横幅应变成绿色
+「已挂载 docker socket：可管理宿主机其他容器」，`docker ps` 能看到你的其他容器。

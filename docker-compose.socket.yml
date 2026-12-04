@@ -1,0 +1,24 @@
+# PiNasDeck — 可选：让网页终端管理宿主机其他容器
+#
+# 用法（在部署目录）：
+#   docker compose -f docker-compose.yml -f docker-compose.socket.yml up -d --force-recreate
+#   # 或写进 .env：COMPOSE_FILE=docker-compose.yml:docker-compose.socket.yml 后直接 docker compose up -d
+#
+# 启用后网页终端（侧栏 ⌨）可以做：
+#   docker ps / docker logs <name> / docker restart <name>
+#   cd /volume1/Docker/<项目> && docker compose up -d --build    （更新其他 compose 项目）
+#   docker load -i xx.tar.gz                                     （导入 docker save 的镜像包）
+#
+# ⚠️ 安全说明：挂载 docker.sock 等于把宿主机 root 权限交给本容器
+#   （可以启特权容器、读写宿主任意文件）。仅建议在单用户 + 强密码 + 内网/反代环境启用。
+# ⚠️ 它**不能**用来重建 PiNasDeck 自己：容器杀掉自己后命令行随之终止，会导致半截状态。
+#   升级 PiNasDeck 本身仍需宿主机执行 upgrade.sh。
+services:
+  pi-nas-deck:
+    volumes:
+      # 让容器能指挥宿主机的 docker（管理其他容器）
+      - /var/run/docker.sock:/var/run/docker.sock
+      # 部署目录：**内外路径必须一致**，否则 docker-compose 的相对绑定挂载（./data:/app/data）
+      # 会被解析成容器内路径，而守护进程按宿主机路径找不到 → 凭空创建错误目录。
+      # 按你 NAS 实际路径修改（大写 Docker / 小写 docker 都可能）
+      - /volume1/Docker:/volume1/Docker

@@ -47,9 +47,12 @@
   realpath 校验防 symlink 逃逸；禁删项目根；copy/move 预算 ≤2GB/20000 文件、
   目录不可移入自身子树，move 优先 rename、EXDEV 降级 copy+rm；PUT file 支持新建 .md/.txt）；上传是流式裸字节（streamToDisk 带背压、
   500MB 上限、tmp+rename 落盘，绕开 JSON body 70MB 限制，在通用路由分发之前拦截）；
-  预览限读前 1MiB，首 8KB 含 NUL 判二进制；/api/fs/raw 是图片/PDF 直连流（token 走 query，
+  预览限读前 1MiB，首 8KB 含 NUL 判二进制；xlsx/csv 走 lib/xlsx.js（零依赖：
+  共享字符串/内联串/布尔/列字母定位/日期格式→序列号转 Date，上限 500行×60列）；/api/fs/raw 是图片/PDF 直连流（token 走 query，
   <img>/<iframe> 发不了 header），content-type 白名单；docx 走 lib/docx.js 零依赖 zip 读取
-  提取正文（≤50MB，store/deflate 两种条目），.doc/.xls/.ppt 返回 legacy-office 提示转新格式。
+  提取正文（≤50MB，store/deflate 两种条目），.doc/.xls/.ppt 返回 legacy-office 提示转新格式；pptx 走 lib/pptx.js
+  （句柄式 openZip，只读幻灯片 XML，350MB 也只占 14MB）；docx 升级为结构化块
+  （标题/加粗/表格）；Office 包内图片走 /api/fs/zip-entry；前端默认右栏就地预览。
   笔记库：/api/fs/md-index（全部 .md 清单，跳过点开头目录，≤5000）、
   /api/fs/backlinks（入链扫描，≤300 文件/10s 预算，行号+摘要）、
   /api/fs/changed-since（轮次产出：turnStart 后新增/修改的文件，≤20000 文件/3s 预算）、PUT /api/fs/file

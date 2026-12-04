@@ -1,59 +1,13 @@
-// docx 文本提取：零依赖最小 zip 读取 + word/document.xml 去标签。
-// docx 是 zip（word/document.xml 存正文）；zip 中央目录在文件尾，必须完整读取。
-// 只支持 store(0) 与 deflate(8) 两种压缩方式（docx 实际只用这两种）。
-import { inflateRawSync } from "node:zlib";
-
-const EOCD_SIG = 0x06054b50;
-const CDIR_SIG = 0x02014b50;
-const LOCAL_SIG = 0x04034b50;
+// docx 文本提取：零依赖 zip 读取（见 ./zip.js）+ word/document.xml 去标签。
+// docx 是 zip（word/document.xml 存正文）。
+import { readZipEntries } from "./zip.js";
 
 /** 从 docx Buffer 提取纯文本；非 zip / 缺 document.xml 时抛错。 */
 export function extractDocxText(buffer) {
-  const entries = readZipEntries(buffer, ["word/document.xml"]);
+  const entries = readZipEntries(buffer, ["word/document.xml"], "docx 文件");
   const xml = entries.get("word/document.xml");
   if (!xml) throw new Error("docx 缺少 word/document.xml");
   return docxXmlToText(xml.toString("utf8"));
-}
-
-/** 只解析指定条目（names 为空则全部），返回 name -> Buffer。 */
-function readZipEntries(buffer, names) {
-  const want = names && names.length ? new Set(names) : null;
-  // 找 EOCD：从尾部回扫最多 64KB（zip 注释上限）
-  let eocd = -1;
-  const scanStart = Math.max(0, buffer.length - 65_557);
-  for (let i = buffer.length - 22; i >= scanStart; i--) {
-    if (buffer.readUInt32LE(i) === EOCD_SIG) {
-      eocd = i;
-      break;
-    }
-  }
-  if (eocd < 0) throw new Error("不是有效的 docx（zip）文件");
-  const count = buffer.readUInt16LE(eocd + 10);
-  let offset = buffer.readUInt32LE(eocd + 16);
-  const out = new Map();
-  for (let i = 0; i < count; i++) {
-    if (buffer.readUInt32LE(offset) !== CDIR_SIG) break;
-    const method = buffer.readUInt16LE(offset + 10);
-    const compSize = buffer.readUInt32LE(offset + 20);
-    const nameLen = buffer.readUInt16LE(offset + 28);
-    const extraLen = buffer.readUInt16LE(offset + 30);
-    const commentLen = buffer.readUInt16LE(offset + 32);
-    const localOffset = buffer.readUInt32LE(offset + 42);
-    const name = buffer.toString("utf8", offset + 46, offset + 46 + nameLen);
-    offset += 46 + nameLen + extraLen + commentLen;
-    if (want && !want.has(name)) continue;
-    // 本地头：文件名/扩展字段长度可与中央目录不同，须以本地头为准计算数据起点
-    if (buffer.readUInt32LE(localOffset) !== LOCAL_SIG) throw new Error("zip 本地头损坏");
-    const lNameLen = buffer.readUInt16LE(localOffset + 26);
-    const lExtraLen = buffer.readUInt16LE(localOffset + 28);
-    const dataStart = localOffset + 30 + lNameLen + lExtraLen;
-    const data = buffer.subarray(dataStart, dataStart + compSize);
-    if (method === 0) out.set(name, Buffer.from(data));
-    else if (method === 8) out.set(name, inflateRawSync(data));
-    else throw new Error(`不支持的 zip 压缩方式: ${method}`);
-    if (want && out.size === want.size) break;
-  }
-  return out;
 }
 
 /** document.xml → 纯文本：段落换行、tab 保留、去全部标签、解实体。 */
@@ -71,4 +25,101 @@ export function docxXmlToText(xml) {
     .replace(/&amp;/g, "&") // &amp; 必须最后解，防二次解码
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
+
+/**
+ * 结构化解析 document.xml → 块列表（标题/段落/表格），用于富预览。
+ * 块形状：
+ *   { type: "h", level: 1..6, runs: [{text, bold?, italic?}] }
+ *   { type: "p", runs: [...] }
+ *   { type: "table", rows: [[{runs:[...]}]] }
+ * 说明：不做编号列表/脚注/图片（需要 numbering.xml、rels、媒体流，收益低）。
+ */
+export function extractDocxBlocks(buffer) {
+  const entries = readZipEntries(buffer, ["word/document.xml"], "docx 文件");
+  const xml = entries.get("word/document.xml");
+  if (!xml) throw new Error("docx 缺少 word/document.xml");
+  return docxXmlToBlocks(xml.toString("utf8"));
+}
+
+function xmlDecode(s) {
+  return s
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, c) => String.fromCodePoint(Number(c)))
+    .replace(/&amp;/g, "&");
+}
+
+/** 段落里的 run：<w:r> 带 <w:b/> / <w:i/> 标记，文本在 <w:t>。 */
+function parseRuns(paragraphXml) {
+  const runs = [];
+  for (const m of paragraphXml.matchAll(/<w:r(?:\s[^>]*)?>([\s\S]*?)<\/w:r>/g)) {
+    const body = m[1];
+    const texts = [...body.matchAll(/<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>/g)].map((x) => xmlDecode(x[1]));
+    let text = texts.join("");
+    if (!text) continue;
+    // 粗体/斜体标记在 <w:rPr> 里
+    const rPr = /<w:rPr>([\s\S]*?)<\/w:rPr>/.exec(body)?.[1] || "";
+    runs.push({ text, bold: /<w:b\/>|<w:b\s[^>]*\/>/.test(rPr) || undefined, italic: /<w:i\/>|<w:i\s[^>]*\/>/.test(rPr) || undefined });
+  }
+  return runs;
+}
+
+/** 标题级别：pStyle 为 Heading1..6 或 中文样式名（标题 1）。 */
+function headingLevel(paragraphXml) {
+  const style = /<w:pStyle\s+w:val="([^"]+)"/.exec(paragraphXml)?.[1] || "";
+  const m = /^heading\s*(\d)$/i.exec(style) || /^(\d)$/.exec(style);
+  if (m) return Math.min(6, Math.max(1, Number(m[1])));
+  const cn = /^(?:标题|標題)\s*(\d)$/.exec(style);
+  if (cn) return Math.min(6, Math.max(1, Number(cn[1])));
+  return 0;
+}
+
+export function docxXmlToBlocks(xml) {
+  const blocks = [];
+  // 顶层顺序遍历：段落与表格（表格内部段落不再单独输出）
+  const body = /<w:body>([\s\S]*)<\/w:body>/.exec(xml)?.[1] ?? xml;
+  let idx = 0;
+  while (idx < body.length) {
+    const pAt = body.indexOf("<w:p", idx);
+    const tAt = body.indexOf("<w:tbl", idx);
+    // 找不到任何一个 → 结束
+    if (pAt < 0 && tAt < 0) break;
+    // 取更靠前的那个（表格优先处理为整体）
+    const useTable = tAt >= 0 && (pAt < 0 || tAt < pAt);
+    if (useTable) {
+      const end = body.indexOf("</w:tbl>", tAt);
+      if (end < 0) break;
+      const tblXml = body.slice(tAt, end + 8);
+      const rows = [];
+      for (const tr of tblXml.matchAll(/<w:tr(?:\s[^>]*)?>([\s\S]*?)<\/w:tr>/g)) {
+        const cells = [];
+        for (const tc of tr[1].matchAll(/<w:tc(?:\s[^>]*)?>([\s\S]*?)<\/w:tc>/g)) {
+          const cellRuns = [];
+          for (const p of tc[1].matchAll(/<w:p(?:\s[^>]*)?>[\s\S]*?<\/w:p>/g)) cellRuns.push(...parseRuns(p[0]));
+          cells.push({ runs: cellRuns });
+        }
+        if (cells.length) rows.push(cells);
+      }
+      if (rows.length) blocks.push({ type: "table", rows });
+      idx = end + 8;
+      continue;
+    }
+    // 段落：需要跳过自闭合 <w:p/>
+    const pEnd = body.indexOf("</w:p>", pAt);
+    if (pEnd < 0) break;
+    const pXml = body.slice(pAt, pEnd + 6);
+    const level = headingLevel(pXml);
+    const runs = parseRuns(pXml);
+    if (runs.length) {
+      blocks.push(level ? { type: "h", level, runs } : { type: "p", runs });
+    } else if (blocks.length && blocks[blocks.length - 1].type === "p") {
+      // 空段落保留为间距（连着多个空段落只留一个）
+      blocks.push({ type: "p", runs: [] });
+    }
+    idx = pEnd + 6;
+  }
+  return blocks;
 }

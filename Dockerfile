@@ -8,13 +8,48 @@ RUN (sed -i 's@deb.debian.org@mirrors.ustc.edu.cn@g' /etc/apt/sources.list.d/deb
 
 # pi 运行所需的基础工具（内置 bash 工具会用到）；python3 供 agent 脚本类任务使用
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends bash git ripgrep ca-certificates tini python3 python3-pip python3-venv \
+  && apt-get install -y --no-install-recommends bash git ripgrep ca-certificates curl tini python3 python3-pip python3-venv \
   && rm -rf /var/lib/apt/lists/*
 
-# 全局安装 pi CLI。默认锁定 1.5.2（与 RPC/扩展 UI 协议冒烟一致）；
+# Docker CLI（仅客户端）：用于从网页终端管理**宿主机的其他容器**（需挂 /var/run/docker.sock）。
+# 用静态二进制只取 docker，避免拉入 containerd/runc（省 ~150MB）。
+# 多镜像自动回退（不同 NAS 出口对各家镜像权限不同：实测 USTC 在部分节点返回 403）。
+# 关键设计：**下载失败不阻断构建**——docker CLI 是可选能力，升级本身不能因它失败；
+# 终端页会自检并在缺少时提示。
+# 注意：它不能用来重建 PiNasDeck 自己（容器无法杀掉自己后继续执行）。
+ARG DOCKER_CLI_VERSION=29.9.3
+ARG DOCKER_CLI_MIRRORS="https://mirrors.tuna.tsinghua.edu.cn/docker-ce/linux/static/stable https://mirrors.ustc.edu.cn/docker-ce/linux/static/stable https://mirrors.bfsu.edu.cn/docker-ce/linux/static/stable https://download.docker.com/linux/static/stable"
+RUN set -eux; \
+    arch="$(dpkg --print-architecture)"; \
+    case "$arch" in amd64) darch=x86_64 ;; *) darch=aarch64 ;; esac; \
+    got=""; \
+    for base in $DOCKER_CLI_MIRRORS; do \
+      echo "[build] 尝试 docker CLI：$base"; \
+      if curl -fsSL --retry 2 --retry-delay 3 --connect-timeout 20 \
+           "$base/$darch/docker-${DOCKER_CLI_VERSION}.tgz" -o /tmp/docker.tgz; then \
+        got="$base"; break; \
+      fi; \
+      rm -f /tmp/docker.tgz; \
+    done; \
+    if [ -n "$got" ] \
+       && tar -xzf /tmp/docker.tgz -C /tmp \
+       && install -m 0755 /tmp/docker/docker /usr/local/bin/docker; then \
+      echo "[build] docker CLI 安装成功（来源 $got）"; \
+      /usr/local/bin/docker --version || true; \
+    else \
+      echo "[build] ⚠ docker CLI 不可用（可选能力，已跳过；网页终端将无法管理其他容器）"; \
+    fi; \
+    rm -rf /tmp/docker /tmp/docker.tgz
+
+# compose（可选）：Debian 自带 v1，兼容基础 compose 文件；失败不影响 docker CLI 使用
+RUN apt-get update \
+  && (apt-get install -y --no-install-recommends docker-compose || echo "[build] docker-compose 不可用（可选组件，跳过）") \
+  && rm -rf /var/lib/apt/lists/*
+
+# 全局安装 pi CLI。默认锁定 1.8.0（与 RPC/扩展 UI 协议冒烟一致）；
 # 可 --build-arg PI_VERSION=x.y.z 覆盖，或 PI_VERSION=latest 跟最新。
 # NPM_REGISTRY 默认走 npmmirror（国内稳定）；想用官方源：--build-arg NPM_REGISTRY=https://registry.npmjs.org
-ARG PI_VERSION=1.5.2
+ARG PI_VERSION=1.8.0
 ARG NPM_REGISTRY=https://registry.npmmirror.com
 # 构建时间由 upgrade.sh 传入（docker build --build-arg BUILD_DATE=…），显示在设置→系统页
 ARG BUILD_DATE=unknown

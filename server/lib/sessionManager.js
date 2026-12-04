@@ -284,6 +284,11 @@ export class SessionManager {
     return { key, state };
   }
 
+  /** 公开：拿到进程当前 key（key 会因新会话落盘而迁移）。 */
+  keyOf(proc) {
+    return this._keyOf(proc);
+  }
+
   _keyOf(proc) {
     for (const [key, value] of this.processes) if (value === proc) return key;
     return "";

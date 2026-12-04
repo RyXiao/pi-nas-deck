@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
   <title>PiNasDeck</title>
   <script>try{document.documentElement.dataset.theme=localStorage.getItem("pnd-theme")||"dark";}catch(e){}</script>
   <link rel="stylesheet" href="/style.css">
@@ -46,6 +46,7 @@
       <header id="mobile-topbar" class="mobile-only">
         <button id="mobile-nav-btn" class="icon-btn" title="项目与会话">☰</button>
         <span id="mobile-title">🥧 PiNasDeck</span>
+        <button id="mobile-model-btn" class="model-chip" title="切换模型">模型</button>
         <button id="mobile-fs-btn" class="icon-btn" title="文件树">📁</button>
       </header>
       <!-- Chrome 式标签栏：文件标签 + 工作区标签（≥1 个文件标签时显示） -->
@@ -66,11 +67,12 @@
           <div id="quick-menu" class="hidden"></div>
           <div id="attachments" class="hidden"></div>
           <div class="composer-row">
+            <button id="mobile-plus-btn" class="composer-plus mobile-only" title="更多">＋</button>
             <button id="attach-btn" class="composer-btn" title="添加附件（图片直接内联，其他文件上传给 agent 读取）">📎 附件</button>
             <button id="skills-btn" class="composer-btn" title="插入 Skill（点击选择，直接填入 /命令）">⚡ Skill</button>
             <button id="mcp-btn" class="composer-btn" title="引用 MCP（点击选择服务器）">🔌 MCP</button>
-            <textarea id="input" placeholder="输入消息… (Enter 发送，Shift+Enter 换行，可拖入文件)" rows="2"></textarea>
-            <button id="send-btn" class="primary">发送</button>
+            <textarea id="input" placeholder="输入消息…" rows="1"></textarea>
+            <button id="send-btn" class="primary" title="发送">发送</button>
           </div>
           <input type="file" id="file-input" multiple hidden>
         </footer>
@@ -129,6 +131,9 @@
             <button id="note-back-btn" class="icon-btn hidden" title="后退">⬅</button>
             <button id="note-forward-btn" class="icon-btn hidden" title="前进">➡</button>
             <button id="note-edit-btn" class="icon-btn hidden" title="编辑（Ctrl+S 保存；md 支持 [[ 插链）">✎ 编辑</button>
+            <button id="file-back-tree-btn" class="icon-btn hidden" title="返回文件树">◀ 文件树</button>
+            <button id="file-expand-btn" class="icon-btn hidden" title="在主区标签页中打开（铺满可用空间）">⤢ 全屏</button>
+            <button id="file-panel-btn" class="icon-btn hidden" title="在右侧栏打开（可以边聊天边看）">⊟ 侧栏</button>
             <button id="html-scripts-btn" class="icon-btn hidden" title="允许此页面运行脚本（仍在隔离沙箱，拿不到登录态）">▶ 脚本</button>
             <button id="pdf-convert-btn" class="icon-btn hidden" title="零 token 转为 Markdown 文本（服务端提取，缓存复用）">⤵MD</button>
             <button id="file-md-btn" class="icon-btn hidden" title="切换 Markdown 渲染">Md</button>
@@ -144,6 +149,8 @@
 
     <!-- 右侧文件树面板（PiDeck 式）：常驻屏幕右缘，点文件在主区预览，树不消失 -->
     <aside id="fs-panel" class="hidden">
+      <div id="fs-resize" title="拖动调整宽度，双击复位"></div>
+      <div id="fs-preview-host" class="hidden"></div>
       <div class="fs-panel-header">
         <select id="fs-panel-project-select" title="选择项目"></select>
         <div class="header-actions">
@@ -170,6 +177,18 @@
   </div>
 
   <div id="toast" class="hidden"></div>
+
+  <!-- 移动端底部动作面板（＋）与模型选择面板 -->
+  <div id="sheet-backdrop" class="hidden"></div>
+  <div id="action-sheet" class="sheet hidden">
+    <button class="sheet-item" data-act="attach"><span>📎</span>添加附件</button>
+    <button class="sheet-item" data-act="skill"><span>⚡</span>插入 Skill</button>
+    <button class="sheet-item" data-act="mcp"><span>🔌</span>引用 MCP</button>
+  </div>
+  <div id="model-sheet" class="sheet hidden">
+    <div class="sheet-title">切换模型</div>
+    <div id="model-sheet-list"></div>
+  </div>
 
   <!-- 上传进度卡：多文件/文件夹上传时常驻右下角，可取消 -->
   <div id="upload-progress" class="hidden">

@@ -118,7 +118,12 @@ function connectWs() {
   };
   ws.onmessage = (e) => {
     const msg = JSON.parse(e.data);
-    if (msg.type === "event" && msg.key === state.wsKey) handleEvent(msg.record);
+    if (msg.type === "event") {
+      // 不再只靠 key 匹配：进程 key 会在新会话落盘后迁移（new:* → 会话文件），
+      // key 一旦失配就会“消息发出去了但界面不刷新”。服务端只把本连接订阅的
+      // 会话事件发给本连接，所以只要当前有活动会话就接受。
+      if (state.activeSession || msg.key === state.wsKey) handleEvent(msg.record);
+    }
     else if (msg.type === "attached") {
       state.wsKey = msg.key;
       void onAttached(msg.state).then(flushPendingPrompt).catch(() => {});
@@ -148,6 +153,10 @@ function connectWs() {
     } else if (msg.type === "broadcast") {
       if (msg.channel === "wechat:status" && state.settingsTab === "wechat") renderSettings();
       if (msg.channel === "wechat:login" && msg.payload?.accountId) lastLoginPhases[msg.payload.accountId] = msg.payload.phase || "idle";
+      // 进程 key 迁移（新会话落盘）：同步前端 wsKey，否则后续请求会打空
+      if (msg.channel === "session:key-changed" && msg.payload?.oldKey === state.wsKey) {
+        state.wsKey = msg.payload.newKey;
+      }
     }
   };
 }
@@ -270,7 +279,16 @@ async function projectRow(project) {
     if (!visible.length) {
       group.append(el("div", "hint", sessions.length ? "（会话已归档，点下方按钮显示）" : "暂无会话"));
     }
-    for (const session of visible) group.append(await sessionRow(project, session));
+    // 按时间分组（今天/昨天/本周/更早）——对齐 PiDeck/DeepSeek 的会话列表形态
+    let lastBucket = null;
+    for (const session of visible) {
+      const bucket = timeBucket(session.timestamp);
+      if (bucket !== lastBucket) {
+        group.append(el("div", "sess-bucket", bucket));
+        lastBucket = bucket;
+      }
+      group.append(await sessionRow(project, session));
+    }
     wrapper.append(group);
   }
   return wrapper;
@@ -296,7 +314,8 @@ async function sessionRow(project, session) {
     name.append(dot);
   }
   name.append(document.createTextNode(session.name || session.preview || "（空会话）"));
-  const meta = el("div", "sub", new Date(session.timestamp).toLocaleString());
+  const meta = el("div", "sub", relTime(session.timestamp));
+  meta.title = new Date(session.timestamp).toLocaleString(); // 完整时间悬停可看
   left.append(name, meta);
 
   const tags = el("span", "");
@@ -369,6 +388,38 @@ async function fetchSessions(projectId) {
   } catch {
     return [];
   }
+}
+
+/** 相对时间：刚刚 / N 分钟前 / 今天 HH:MM / 昨天 HH:MM / M/D HH:MM（跨年给完整日期）。 */
+function relTime(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const now = new Date();
+  const diff = now.getTime() - d.getTime();
+  if (diff >= 0 && diff < 60_000) return "刚刚";
+  if (diff >= 0 && diff < 3600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
+  const hm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  if (d.toDateString() === now.toDateString()) return `今天 ${hm}`;
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (d.toDateString() === yesterday.toDateString()) return `昨天 ${hm}`;
+  if (d.getFullYear() === now.getFullYear()) return `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+  return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`;
+}
+
+/** 会话分组桶：今天 / 昨天 / 本周 / 更早。 */
+function timeBucket(iso) {
+  const d = new Date(iso);
+  const now = new Date();
+  if (Number.isNaN(d.getTime())) return "更早";
+  if (d.toDateString() === now.toDateString()) return "今天";
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (d.toDateString() === yesterday.toDateString()) return "昨天";
+  const weekAgo = new Date(now);
+  weekAgo.setDate(now.getDate() - 7);
+  if (d >= weekAgo) return "本周";
+  return "更早";
 }
 
 async function selectProject(project, expand = false) {
@@ -541,6 +592,8 @@ async function loadModelSelect() {
     const data = await rpc({ type: "get_available_models" });
     // 过滤脏数据（缺 provider/id）：否则 option.value 会变成 "undefined\\0undefined"
     const models = (data?.models || []).filter((m) => m && m.id && m.provider);
+    state.models = models; // 供移动端模型面板使用
+    updateModelChip();
     if (!models.length) {
       // 不再静默隐藏：保留下拉并显示可读状态
       select.innerHTML = '<option value="">（无可用模型，检查设置→模型）</option>';
@@ -659,15 +712,20 @@ let currentAssistant = null; // {contentEl, blocks: Map<index, {type, text}>}
 let turnStats = null; // 本轮统计：{startedAt, toolIds:Set, files:[], tokens}（结束时进分割行）
 
 function handleEvent(record) {
+  state.lastEventAt = Date.now();
   switch (record.type) {
     case "agent_start":
       state.streaming = true;
+      $("chat-view").classList.add("streaming"); // 移动端只在运行中显示会话头（停止按钮）
+      clearPendingHint(); // 模型开始产出：收起“等待响应”提示
       state.turnStartedAt = Date.now();
       $("abort-btn").classList.remove("hidden");
       $("send-btn").disabled = true;
       break;
     case "agent_settled":
       state.streaming = false;
+      $("chat-view").classList.remove("streaming");
+      clearPendingHint();
       $("abort-btn").classList.add("hidden");
       $("send-btn").disabled = false;
       finalizeAssistant();
@@ -703,6 +761,11 @@ function handleEvent(record) {
         $("chat-title").textContent = record.name;
         loadSessions();
       }
+      break;
+    // 扩展 UI 子协议（pi 1.5）：服务端把所有 pi 记录统一包成 {type:"event",record} 转发，
+    // 所以这里必须按 record.type 判断（曾误写成 msg.type，导致选择题永不渲染、agent 卡死）
+    case "extension_ui_request":
+      handleExtensionUiRequest(record);
       break;
   }
 }
@@ -921,24 +984,48 @@ function sendUiResponse(payload) {
 }
 
 function handleExtensionUiRequest(msg) {
+  // 对话框必须看得见：如果用户当前在文件/终端/设置页，先切回聊天视图
+  // （旧表现：卡片渲染在隐藏的聊天区 → 用户以为“卡死”）
+  if (["select", "confirm", "input", "editor"].includes(msg.method)) {
+    if ($("chat-view").classList.contains("hidden")) {
+      $("file-view").classList.add("hidden");
+      $("term-view").classList.add("hidden");
+      $("settings-view").classList.add("hidden");
+      $("welcome-view").classList.add("hidden");
+      $("chat-view").classList.remove("hidden");
+      renderTabBar();
+    }
+    state.pendingUi = msg.id; // 标记：agent 正在等用户
+  }
   if (msg.method === "notify") {
     toast(String(msg.message || ""), msg.notifyType === "error" || msg.notifyType === "warning");
     return;
   }
+  // fire-and-forget 类（setStatus/setWidget/setTitle/set_editor_text 等）：
+  // 按协议**不应回响应**，直接忽略（之前误发 cancelled 会把日志刷得难看）
+  if (["setStatus", "setWidget", "setTitle", "set_editor_text", "setWorkingMessage", "setWorkingVisible"].includes(msg.method)) {
+    return;
+  }
   if (msg.method === "select" && Array.isArray(msg.options)) {
     renderAskCard({ id: msg.id, question: msg.title || "请选择", options: msg.options });
+    toast("agent 在等你选择（上方卡片）");
     return;
   }
   if (msg.method === "confirm") {
     renderConfirmCard(msg);
+    toast("agent 在等你确认（上方卡片）");
     return;
   }
   if (msg.method === "input") {
     renderInputCard(msg);
+    toast("agent 在等你输入（上方卡片）");
     return;
   }
-  // editor/custom 等暂不支持：取消，绝不卡住模型
-  sendUiResponse({ id: msg.id, cancelled: true });
+  // 仅对**对话框**类回 cancelled（editor 等我们暂不渲染的）；其余未知方法忽略
+  if (["editor"].includes(msg.method)) {
+    sendUiResponse({ id: msg.id, cancelled: true });
+    return;
+  }
 }
 
 /** 选择题卡片（select）：选项按钮点击回 value。 */
@@ -961,6 +1048,16 @@ function renderAskCard(msg) {
     btn.onclick = () => finish(opt);
     row.append(btn);
   }
+  // 跳过：立即解阻塞，模型按默认继续（应对“不想选/卡片异常”场景）
+  const skip = el("button", "ask-option ask-skip", "跳过（默认继续）");
+  skip.onclick = () => {
+    row.querySelectorAll("button").forEach((b) => (b.disabled = true));
+    card.classList.add("answered");
+    card.querySelector(".role").textContent = "⏭ 已跳过，模型按默认继续";
+    state.pendingUi = null;
+    sendUiResponse({ id, cancelled: true });
+  };
+  row.append(skip);
   card.append(row);
   $("messages").append(card);
   scrollBottom();
@@ -1035,6 +1132,7 @@ function finalizeWaitingAskCards() {
     const role = card.querySelector(".role");
     if (role) role.textContent = "⏳ 未作答（超时/已跳过），模型已按默认继续";
   }
+  state.pendingUi = null;
 }
 
 function renderToolEvent(record, status) {
@@ -1288,6 +1386,11 @@ async function sendPrompt() {
     toast("会话连接中，连上后会自动发送");
     return;
   }
+  // agent 正在等选择时再发消息，pi 只会回 “agent is processing”：直接拦住，保留输入
+  if (state.pendingUi) {
+    toast("agent 正在等你回答上方的问题，请先选择（或点「跳过」）", true);
+    return;
+  }
   state.pendingPrompt = false;
   input.value = "";
   autoResize(input);
@@ -1319,15 +1422,36 @@ async function sendPrompt() {
     // 斜杠命令（扩展/模板/skill）必须用 prompt：follow_up/steer 不接受扩展命令；
     // 其余在流式中用 follow_up 排队，空闲时直接 prompt。
     const isSlash = text.startsWith("/");
-    const base = isSlash || !state.streaming ? { type: "prompt", message: text } : { type: "follow_up", message: text };
+    // 关键：不能只依赖本地 state.streaming（漏一次 agent_settled 就会卡在 true，
+    // 之后所有消息被当作 follow_up 排队吞掉 → “发出去没反应”）。这里以 pi 的
+    // get_state 为准；失败才回退本地标志。
+    let streaming = state.streaming;
+    try {
+      const st = await rpc({ type: "get_state" }, 15000);
+      if (st && typeof st.isStreaming === "boolean") streaming = st.isStreaming;
+      state.streaming = streaming; // 同步本地状态，恢复 UI
+      if (!streaming) $("abort-btn").classList.add("hidden");
+    } catch {
+      /* 拿不到就用本地标志 */
+    }
+    const base = isSlash || !streaming ? { type: "prompt", message: text } : { type: "follow_up", message: text };
     if (images.length) base.images = images;
     await rpc(base, 30000);
+    // 乐观提示：模型还没开始返回时也给用户一个“已送达”的反馈
+    showPendingHint();
   } catch (error) {
     toast(error.message, true);
   }
 }
 
 $("send-btn").addEventListener("click", sendPrompt);
+// 手机/平板：软键盘弹出后 100dvh 会变化，把输入框滚回可视区（否则被键盘挡住）
+$("input").addEventListener("focus", () => {
+  if (!isMobile()) return;
+  setTimeout(() => {
+    $("composer").scrollIntoView({ block: "end", behavior: "smooth" });
+  }, 300);
+});
 $("input").addEventListener("keydown", (e) => {
   if (cmdMenuVisible()) {
     if (e.key === "ArrowDown") {
@@ -2825,7 +2949,8 @@ function renderUploadProgress(extra) {
 }
 
 function isMobile() {
-  return window.matchMedia("(max-width: 768px)").matches;
+  // 与 CSS 断点保持一致：窄屏 或 触屏平板（小米 Pad 6S 竖屏 CSS 宽约 1000px）
+  return window.matchMedia("(max-width: 768px), (max-width: 1180px) and (pointer: coarse)").matches;
 }
 
 function syncMobileBackdrop() {
@@ -3045,6 +3170,9 @@ function showWorkspaceView() {
     $("welcome-view").classList.remove("hidden");
   }
   state.activeTab = "workspace";
+  // 回到工作区时恢复右侧文件树（面板内预览会临时隐藏树）
+  $("fs-panel-tree").classList.remove("hidden");
+  $("fs-panel").querySelector(".fs-panel-header")?.classList.remove("hidden");
   renderTabBar();
 }
 
@@ -3055,9 +3183,20 @@ function activateTab(tab) {
   }
   preview = tab;
   state.activeTab = tab.id;
-  $("chat-view").classList.add("hidden");
-  $("welcome-view").classList.add("hidden");
-  $("settings-view").classList.add("hidden");
+  const surface = state.previewSurface || previewSurfaceDefault();
+  // 右侧栏预览：主区保持原样（聊天不被遮住）；标签页预览：隐藏其他视图
+  if (surface === "tab") {
+    $("chat-view").classList.add("hidden");
+    $("welcome-view").classList.add("hidden");
+    $("settings-view").classList.add("hidden");
+    $("term-view").classList.add("hidden");
+  } else {
+    $("chat-view").classList.toggle("hidden", !state.activeSession);
+    $("welcome-view").classList.toggle("hidden", !!state.activeSession);
+    $("settings-view").classList.add("hidden");
+    $("term-view").classList.add("hidden");
+  }
+  setPreviewSurface(surface);
   $("file-view").classList.remove("hidden");
   renderFilePreview();
   renderTabBar();
@@ -3195,7 +3334,15 @@ function renderFilePreview() {
   $("note-forward-btn").disabled = (preview.history?.index ?? 0) >= (preview.history?.stack?.length ?? 1) - 1;
   const banner = $("file-banner");
   let bannerText = "";
-  if (data.kind === "legacy-office") bannerText = "老格式 Office 文件（.doc/.xls/.ppt）无法直接预览，请转存为 .docx/.xlsx/.pptx 再上传";
+  if (data.kind === "legacy-office") {
+    bannerText = data.disguisedAs
+      ? "这个 .xls/.doc 实际是 HTML/XML 导出文件（不是真正的 Office 二进制），建议改名为 .html 预览或用 Excel 另存为 .xlsx/.docx"
+      : "老格式 Office 文件（.doc/.xls/.ppt）无法直接预览，请转存为 .docx/.xlsx/.pptx 再上传";
+  } else if (data.kind === "xlsx" || data.kind === "csv") {
+    const sheets = data.sheets || [];
+    const anyTrunc = sheets.some((s) => s.truncated);
+    bannerText = `表格预览：${sheets.length} 个工作表${anyTrunc ? `，仅显示前 ${data.rowLimit} 行 × ${data.colLimit} 列` : ""}。给 agent 分析时它可自行读取完整数据`;
+  }
   else if (/\.pdf$/i.test(data.path)) bannerText = "PDF 预览为浏览器渲染（不耗 token）；给 agent 分析前点右上「⤵MD」先转成文本（服务端提取，成本降一个量级，且缓存复用）";
   else if (/\.html?$/i.test(data.path)) {
     const tier = preview.htmlTier || "off";
@@ -3239,6 +3386,47 @@ function renderFilePreview() {
     return;
   }
   if (data.binary || data.kind === "legacy-office") return;
+  // 表格预览：xlsx / csv
+  if ((data.kind === "xlsx" || data.kind === "csv") && Array.isArray(data.sheets)) {
+    renderSheetPreview(box, data);
+    return;
+  }
+  if (data.kind === "xlsx-broken") {
+    const tip = el("div", "hint");
+    tip.textContent = data.content || "（解析失败）";
+    box.append(tip);
+    if (data.disguisedAs) {
+      const bar = el("div", "row");
+      const dl = el("button", "primary", "⬇ 下载原文件");
+      dl.onclick = () => {
+        const a = el("a");
+        a.href = fsRawUrl();
+        a.download = data.name;
+        a.click();
+      };
+      bar.append(dl);
+      box.append(bar);
+    }
+    return;
+  }
+  // Word 结构化预览（标题/加粗/表格）
+  if (data.kind === "docx" && Array.isArray(data.blocks)) {
+    box.append(renderDocxBlocks(data.blocks));
+    return;
+  }
+  if (data.kind === "docx-broken") {
+    box.append(el("div", "hint", data.content || "（docx 解析失败）"));
+    return;
+  }
+  // PowerPoint 预览：每页一张卡片（标题 + 正文段落 + 内嵌图片）
+  if (data.kind === "pptx" && Array.isArray(data.slides)) {
+    renderPptxPreview(box, data);
+    return;
+  }
+  if (data.kind === "pptx-broken") {
+    box.append(el("div", "hint", data.content || "（pptx 解析失败）"));
+    return;
+  }
   if (preview.md) {
     const div = el("div", "md-body");
     div.innerHTML = renderNoteMarkdown(data.content);
@@ -3357,6 +3545,161 @@ $("file-download-btn").addEventListener("click", () => {
   a.download = preview.data.name;
   a.click();
 });
+
+/** 表格预览（xlsx / csv）：sheet 切换 + 可滚动表格，行号列号辅助定位。 */
+function renderSheetPreview(box, data) {
+  const sheets = (data.sheets || []).filter(Boolean);
+  if (!sheets.length) {
+    box.append(el("div", "hint", "（无可见工作表）"));
+    return;
+  }
+  let active = 0;
+  const tabs = el("div", "sheet-tabs");
+  const wrap = el("div", "sheet-wrap");
+  const draw = () => {
+    tabs.innerHTML = "";
+    sheets.forEach((s, i) => {
+      const b = el("button", `sheet-tab${i === active ? " active" : ""}`, s.name || `Sheet${i + 1}`);
+      b.onclick = () => {
+        active = i;
+        draw();
+      };
+      tabs.append(b);
+    });
+    wrap.innerHTML = "";
+    const sheet = sheets[active];
+    const rows = sheet.rows || [];
+    if (!rows.length) {
+      wrap.append(el("div", "hint", "（空工作表）"));
+      return;
+    }
+    const cols = Math.min(data.colLimit || 60, rows.reduce((m, r) => Math.max(m, r.length), 0));
+    const table = el("table", "sheet-table");
+    const head = el("tr");
+    head.append(el("th", "rn", "")); // 行号列占位
+    for (let c = 0; c < cols; c++) head.append(el("th", "", columnName(c)));
+    const thead = el("thead");
+    thead.append(head);
+    table.append(thead);
+    const tbody = el("tbody");
+    rows.forEach((row, ri) => {
+      const tr = el("tr");
+      tr.append(el("td", "rn", String(ri + 1)));
+      for (let c = 0; c < cols; c++) {
+        const v = row[c] ?? "";
+        const td = el("td", /^-?\d+(\.\d+)?$/.test(v) ? "num" : "", v);
+        td.title = v;
+        tr.append(td);
+      }
+      tbody.append(tr);
+    });
+    table.append(tbody);
+    wrap.append(table);
+    if (sheet.truncated) wrap.append(el("div", "hint", `已截断：仅显示前 ${data.rowLimit} 行 × ${data.colLimit} 列`));
+  };
+  if (sheets.length > 1) box.append(tabs);
+  box.append(wrap);
+  draw();
+}
+
+/** 0 → A、25 → Z、26 → AA（与 Excel 列名一致） */
+function columnName(i) {
+  let s = "";
+  let n = i + 1;
+  while (n > 0) {
+    const r = (n - 1) % 26;
+    s = String.fromCharCode(65 + r) + s;
+    n = Math.floor((n - 1) / 26);
+  }
+  return s;
+}
+
+/** Word 块渲染：标题/段落/表格（加粗、斜体） */
+function renderDocxBlocks(blocks) {
+  const wrap = el("div", "docx-body");
+  for (const b of blocks || []) {
+    if (b.type === "h") {
+      const h = el(`h${Math.min(6, Math.max(1, b.level || 1))}`);
+      appendRuns(h, b.runs);
+      wrap.append(h);
+    } else if (b.type === "p") {
+      if (!b.runs?.length) {
+        wrap.append(el("div", "docx-gap"));
+        continue;
+      }
+      const p = el("p");
+      appendRuns(p, b.runs);
+      wrap.append(p);
+    } else if (b.type === "table") {
+      const table = el("table", "simple docx-table");
+      for (const row of b.rows || []) {
+        const tr = el("tr");
+        for (const cell of row) {
+          const td = el("td");
+          appendRuns(td, cell.runs || []);
+          tr.append(td);
+        }
+        table.append(tr);
+      }
+      wrap.append(table);
+    }
+  }
+  return wrap;
+}
+
+function appendRuns(host, runs) {
+  for (const r of runs || []) {
+    let node = document.createTextNode(r.text || "");
+    if (r.bold) {
+      const b = el("strong");
+      b.textContent = r.text || "";
+      node = b;
+    }
+    if (r.italic) {
+      const i = el("em");
+      i.append(node);
+      node = i;
+    }
+    host.append(node);
+  }
+}
+
+/** PowerPoint 预览：每页一张卡片（标题/正文/图片） */
+function renderPptxPreview(box, data) {
+  const slides = data.slides || [];
+  if (!slides.length) {
+    box.append(el("div", "hint", "（没有可显示的幻灯片）"));
+    return;
+  }
+  const strip = el("div", "pptx-strip");
+  strip.append(el("span", "hint", `共 ${data.totalSlides || slides.length} 页${data.slidesTruncated ? "（已截断）" : ""}`));
+  box.append(strip);
+  const list = el("div", "pptx-list");
+  for (const s of slides) {
+    const card = el("div", "pptx-slide");
+    const head = el("div", "pptx-head");
+    head.append(el("span", "pptx-no", String(s.index)), el("span", "pptx-title", s.title || "（本页无标题文本）"));
+    card.append(head);
+    if (s.paragraphs?.length) {
+      const body = el("div", "pptx-text");
+      for (const t of s.paragraphs) body.append(el("p", "", t));
+      card.append(body);
+    }
+    if (s.media?.length) {
+      const imgs = el("div", "pptx-media");
+      for (const entry of s.media.slice(0, 5)) {
+        const img = el("img");
+        img.loading = "lazy";
+        img.src = `/api/fs/zip-entry?project=${encodeURIComponent(preview.projectId)}&path=${encodeURIComponent(preview.data.path)}&entry=${encodeURIComponent(entry)}&token=${encodeURIComponent(state.token)}`;
+        img.alt = entry.split("/").pop();
+        imgs.append(img);
+      }
+      card.append(imgs);
+    }
+    list.append(card);
+  }
+  box.append(list);
+}
 
 // ===== Obsidian 式笔记：wiki 链接渲染 + 预览内导航 + 入链 + 编辑 =====
 // 独立 marked 实例（不污染聊天区的全局渲染）；[[x|y]] 在解析前转成 pndwiki: 链接，
@@ -4146,12 +4489,25 @@ function openTermView() {
     state.term.opened = true;
     if (state.ws?.readyState === 1) state.ws.send(JSON.stringify({ type: "term-open" }));
     else termAppend("连接未就绪，请稍候重试…\n", "sys");
+    // 能力探测：是否有 docker socket / 部署目录（决定能不能管理宿主机其他容器）
+    api("/api/terminal/capabilities")
+      .then((cap) => {
+        const banner = $("term-banner");
+        banner.textContent = cap.hint;
+        banner.className = cap.dockerSocket ? "hint term-cap-ok" : "hint term-cap-off";
+        $("term-cwd").textContent = cap.workspaceRoot || "";
+        if (!cap.dockerSocket) {
+          termAppend("\n提示：启用 docker-compose.socket.yml 后才能用 docker 命令管理宿主机其他容器。\n", "sys");
+        } else if (!cap.dockerCli) {
+          termAppend("\n⚠ 已挂 socket 但镜像内无 docker CLI（需 v0.5.6+ 镜像）。\n", "sys");
+        }
+      })
+      .catch(() => {});
   }
   setTimeout(() => $("term-input").focus(), 50);
 }
 
-$("term-btn").addEventListener("click", openTermView);
-$("term-close-btn").addEventListener("click", () => {
+$("term-btn").addEventListener("click", openTermView);$("term-close-btn").addEventListener("click", () => {
   $("term-view").classList.add("hidden");
   showWorkspaceView();
 });
@@ -4191,6 +4547,254 @@ $("term-input").addEventListener("keydown", (e) => {
     state.ws?.send(JSON.stringify({ type: "term-signal" }));
     termAppend("^C\n", "sys");
   }
+});
+
+// ===== 发送反馈与自愈看门狗 =====
+// 两个作用：① 消息已送出但模型还没开始时给可见反馈（之前“发了没反应”）；
+// ② 流式状态卡住/事件漏收时自动 fsync（用 get_state + get_messages 自愈）。
+state.pendingHintEl = null;
+state.lastEventAt = 0;
+
+function showPendingHint() {
+  clearPendingHint();
+  const box = el("div", "msg pending-hint", "⌛ 已发送，等待模型响应…");
+  $("messages").append(box);
+  state.pendingHintEl = box;
+  scrollBottom();
+}
+
+function clearPendingHint() {
+  state.pendingHintEl?.remove();
+  state.pendingHintEl = null;
+}
+
+/** 调用方：agent_start 时清除提示；每收到一条事件都刷新 lastEventAt。 */
+setInterval(async () => {
+  if (!state.activeSession || !state.wsKey) return;
+  if (!state.streaming) return;
+  const idle = Date.now() - (state.lastEventAt || 0);
+  if (idle < 90_000) return; // 90 秒无事件才检查
+  try {
+    const st = await rpc({ type: "get_state" }, 15000);
+    if (st && st.isStreaming === false) {
+      // pi 其实空闲了：清标志 + 重拉历史（把漏掉的内容补上）
+      state.streaming = false;
+      $("abort-btn").classList.add("hidden");
+      $("send-btn").disabled = false;
+      clearPendingHint();
+      const msgs = await rpc({ type: "get_messages" }, 20000).catch(() => null);
+      if (msgs?.messages) renderHistory(msgs.messages);
+      toast("已自动同步消息（之前事件可能丢失）");
+    }
+  } catch {
+    /* 忽略 */
+  }
+}, 30_000);
+
+// ===== 移动端底部面板（＋ 动作 / 模型切换）=====
+// 设计原因：手机上顶栏 + 会话头 + 输入区三层会占掉半屏，且模型下拉会把用户
+// 消息挤成窄条（旧布局就是这样）。现在：模型选择收进顶栏胶囊，附件/Skill/MCP
+// 收进「＋」面板，输入区只剩「＋ 输入框 发送」。
+function openSheet(which) {
+  closeSheet();
+  $("sheet-backdrop").classList.remove("hidden");
+  $(which).classList.remove("hidden");
+  if (which === "model-sheet") renderModelSheet();
+}
+
+function closeSheet() {
+  $("sheet-backdrop").classList.add("hidden");
+  $("action-sheet").classList.add("hidden");
+  $("model-sheet").classList.add("hidden");
+}
+
+$("sheet-backdrop").addEventListener("click", closeSheet);
+
+$("mobile-plus-btn").addEventListener("click", () => openSheet("action-sheet"));
+
+for (const btn of document.querySelectorAll("#action-sheet .sheet-item")) {
+  btn.addEventListener("click", () => {
+    const act = btn.dataset.act;
+    closeSheet();
+    // 复用桌面端按钮的处理逻辑，避免两套实现漂移
+    if (act === "attach") $("file-input").click();
+    else if (act === "skill") $("skills-btn").click();
+    else if (act === "mcp") $("mcp-btn").click();
+  });
+}
+
+$("mobile-model-btn").addEventListener("click", () => openSheet("model-sheet"));
+
+/** 模型面板：列出可用模型（带服务商），点选即切换。 */
+function renderModelSheet() {
+  const list = $("model-sheet-list");
+  list.innerHTML = "";
+  const models = (state.models || []).filter((m) => m && m.id && m.provider);
+  if (!models.length) {
+    list.append(el("div", "hint", "（无可用模型，去设置 → 模型 查看）"));
+    return;
+  }
+  for (const m of models) {
+    const active = m.id === state.currentModelId && (!state.currentModelProvider || m.provider === state.currentModelProvider);
+    const b = el("button", `model-option${active ? " active" : ""}`);
+    b.append(el("span", "mo-name", `${m.name || m.id}${active ? "  ✓" : ""}`), el("span", "mo-prov", `${m.provider}/${m.id}`));
+    b.onclick = async () => {
+      closeSheet();
+      try {
+        const res = await rpc({ type: "set_model", provider: m.provider, modelId: m.id }, 20000);
+        state.currentModelId = res?.id || m.id;
+        state.currentModelProvider = res?.provider || m.provider;
+        updateModelChip();
+        toast(`已切换到 ${m.name || m.id}`);
+      } catch (error) {
+        toast(`切换失败：${error.message}`, true);
+      }
+    };
+    list.append(b);
+  }
+}
+
+/** 顶栏胶囊显示当前模型短名。 */
+function updateModelChip() {
+  const chip = $("mobile-model-btn");
+  if (!chip) return;
+  const m = (state.models || []).find((x) => x.id === state.currentModelId && (!state.currentModelProvider || x.provider === state.currentModelProvider));
+  const label = m?.name || state.currentModelId || "模型";
+  chip.textContent = label.length > 14 ? `${label.slice(0, 13)}…` : label;
+  chip.title = state.currentModelProvider ? `${state.currentModelProvider}/${state.currentModelId}` : label;
+}
+
+// ===== 右侧文件树宽度拖拽（对齐 PiDeck：可调宽 + 双击复位 + 持久化）=====
+const FS_WIDTH_KEY = "pnd-fs-width";
+const FS_WIDTH_DEFAULT = 280;
+const FS_WIDTH_MIN = 220;
+const FS_WIDTH_MAX = 760;
+
+function applyFsWidth(w) {
+  const width = Math.max(FS_WIDTH_MIN, Math.min(FS_WIDTH_MAX, Math.round(w)));
+  $("fs-panel").style.width = `${width}px`;
+  $("fs-panel").style.minWidth = `${width}px`;
+  try {
+    localStorage.setItem(FS_WIDTH_KEY, String(width));
+  } catch {
+    /* 隐私模式 */
+  }
+}
+
+(() => {
+  const saved = Number(localStorage.getItem(FS_WIDTH_KEY));
+  if (Number.isFinite(saved) && saved > 0) applyFsWidth(saved);
+})();
+
+$("fs-resize").addEventListener("mousedown", (e) => {
+  e.preventDefault();
+  const startX = e.clientX;
+  const startW = $("fs-panel").getBoundingClientRect().width;
+  document.body.classList.add("fs-resizing");
+  const onMove = (ev) => applyFsWidth(startW - (ev.clientX - startX)); // 右侧面板：向左拖变宽
+  const onUp = () => {
+    document.body.classList.remove("fs-resizing");
+    document.removeEventListener("mousemove", onMove);
+    document.removeEventListener("mouseup", onUp);
+  };
+  document.addEventListener("mousemove", onMove);
+  document.addEventListener("mouseup", onUp);
+});
+
+$("fs-resize").addEventListener("dblclick", () => applyFsWidth(FS_WIDTH_DEFAULT));
+
+// ===== 预览布局（对齐 PiDeck）：默认主区标签页，可切换为右栏侧预览 =====
+// 选主区而非右栏的原因：右栏宽 400-500px，打开 430 页 PDF / 宽表格 / PPT 时
+// 主区会空出大片白白区域，阅读面积浪费（v0.6.0 把右栏设为默认是个倒车键）。
+// 现在：默认主区铺满；想边聊边看时点「⊟ 侧栏」切过去（选择会被记住）。
+const SURFACE_PREF_KEY = "pnd-preview-surface";
+
+function previewSurfaceDefault() {
+  if (isMobile()) return "tab"; // 手机屏幕窄，抽屉里预览不如标签页
+  const pref = localStorage.getItem(SURFACE_PREF_KEY);
+  return pref === "panel" ? "panel" : "tab";
+}
+
+function persistSurface(surface) {
+  try {
+    localStorage.setItem(SURFACE_PREF_KEY, surface);
+  } catch {
+    /* 隐私模式 */
+  }
+}
+
+function setPreviewSurface(surface) {
+  const view = $("file-view");
+  const host = $("fs-preview-host");
+  if (!view) return;
+  if (surface === "panel") {
+    if (view.parentElement !== host) host.append(view);
+    host.classList.remove("hidden");
+    $("fs-panel").classList.remove("hidden");
+    // 记录是不是预览自己把树面板打开的：切回主区时据此自动收起，拿回宽度
+    if (!state.fsOpen) {
+      state.fsOpen = true;
+      state.fsAutoOpened = true;
+    }
+    // 首次开预览时自动放宽：280px 看表格/PPT 太挤；用户手动拖过的宽度不覆盖
+    try {
+      const saved = Number(localStorage.getItem("pnd-fs-width"));
+      const cur = $("fs-panel").getBoundingClientRect().width;
+      if (!(Number.isFinite(saved) && saved > 0) || cur < 400) {
+        const target = Math.min(560, Math.max(420, Math.round(window.innerWidth * 0.34)));
+        if (cur < target) applyFsWidth(target);
+      }
+    } catch {
+      /* 忽略 */
+    }
+    // 面板内预览时隐藏文件树列表（返回按钮切回）
+    $("fs-panel-tree").classList.add("hidden");
+    $("fs-panel").querySelector(".fs-panel-header")?.classList.add("hidden");
+    $("file-back-tree-btn").classList.remove("hidden");
+    $("file-expand-btn").classList.remove("hidden");
+    $("file-panel-btn").classList.add("hidden");
+    renderTabBar();
+  } else {
+    if (view.parentElement !== $("content")) $("content").append(view);
+    // 主区标签页模式：铺满可用空间（其他视图必须隐藏）
+    $("chat-view").classList.add("hidden");
+    $("welcome-view").classList.add("hidden");
+    $("settings-view").classList.add("hidden");
+    $("term-view").classList.add("hidden");
+    host.classList.add("hidden");
+    // 预览自动打开的树面板，切回主区时自动收起，让预览拿到全部宽度
+    if (state.fsAutoOpened) {
+      state.fsAutoOpened = false;
+      state.fsOpen = false;
+      persistFsState();
+      syncFsPanel();
+    }
+    $("fs-panel-tree").classList.remove("hidden");
+    $("fs-panel").querySelector(".fs-panel-header")?.classList.remove("hidden");
+    $("file-back-tree-btn").classList.add("hidden");
+    $("file-expand-btn").classList.add("hidden");
+    $("file-panel-btn").classList.remove("hidden");
+  }
+  state.previewSurface = surface;
+}
+
+/** 从面板预览退回文件树（不关闭预览，切回树视图）。 */
+function backToTree() {
+  $("file-view").classList.add("hidden");
+  $("fs-panel-tree").classList.remove("hidden");
+  $("fs-panel").querySelector(".fs-panel-header")?.classList.remove("hidden");
+  if (state.fsOpen && currentFsProject()) void renderFs(currentFsProject());
+}
+
+$("file-back-tree-btn").addEventListener("click", backToTree);
+$("file-expand-btn").addEventListener("click", () => {
+  persistSurface("tab");
+  setPreviewSurface("tab");
+});
+$("file-panel-btn").addEventListener("click", () => {
+  persistSurface("panel");
+  setPreviewSurface("panel");
+  renderFilePreview();
 });
 
 // ===== 会话搜索 =====

@@ -34,6 +34,16 @@ assert(htmlSrc.includes('id="term-view"') && htmlSrc.includes('id="term-output"'
 assert(appSrc.includes("termAppend") && appSrc.includes("stripAnsi"), "前端终端渲染 + ANSI 清理");
 
 // 3. pi 版本
-assert(/ARG PI_VERSION=1\.5\.2/.test(dockerfile), "Dockerfile 锁定 pi 1.5.2");
+assert(/ARG PI_VERSION=1\.8\.0/.test(dockerfile), "Dockerfile 锁定 pi 1.8.0");
+
+// 4. v0.5.6：docker CLI + socket 能力探测 + 可选挂载覆盖文件
+assert(dockerfile.includes("DOCKER_CLI_MIRRORS") && dockerfile.includes("install -m 0755 /tmp/docker/docker") && dockerfile.includes("for base in $DOCKER_CLI_MIRRORS"), "镜像内置 docker CLI（静态二进制 + 多镜像回退）");
+assert(dockerfile.includes("可选能力，已跳过"), "docker CLI 失败不阻断构建");
+assert(serverSrc.includes("/api/terminal/capabilities") && serverSrc.includes("canManageContainers"), "终端能力探测 API");
+assert(appSrc.includes("term-cap-ok") && appSrc.includes("docker-compose.socket.yml"), "终端横幅提示挂载状态");
+const fsmod = await import("node:fs");
+const override = fsmod.readFileSync(join(root, "docker-compose.socket.yml"), "utf8");
+assert(override.includes("/var/run/docker.sock") && override.includes("/volume1/Docker:/volume1/Docker"), "可选覆盖文件含两个挂载且路径内外一致");
+assert(override.includes("不能") && override.includes("升级 PiNasDeck"), "覆盖文件明确标注自升级限制");
 
 console.log("\nV0.5.5 FEATURE TESTS PASSED");

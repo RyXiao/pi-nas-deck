@@ -7,8 +7,11 @@ import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import QRCode from "qrcode";
 import { WebSocketServer } from "ws";
+import { openZip, readZipEntries } from "./lib/zip.js";
 import { Auth } from "./lib/auth.js";
-import { extractDocxText } from "./lib/docx.js";
+import { extractDocxBlocks, extractDocxText } from "./lib/docx.js";
+import { parsePptxFile } from "./lib/pptx.js";
+import { parseCsv, parseXlsx, sniffDisguisedSheet } from "./lib/xlsx.js";
 import { convertPdfToMd } from "./lib/pdfConvert.js";
 import { syncBuiltinExtensions } from "./lib/extensions.js";
 import { readJson, writeJson } from "./lib/store.js";
@@ -98,6 +101,11 @@ function setPrefs(patch) {
 const sessions = new SessionManager(join(DATA_DIR, "projects.json"), SESSION_DIR, {
   getDefaultModel: () => getPrefs().defaultModel,
 });
+// 新会话首次落盘时进程 key 会从 new:* 迁移到会话文件路径：通知前端更新 wsKey，
+// 否则后续 rpc/detach 会拿旧 key 打空（v0.5.8 接线；之前 _pendingKeyFix 从未赋值）。
+sessions._pendingKeyFix = (oldKey, newKey) => {
+  broadcast("session:key-changed", { oldKey, newKey });
+};
 
 /** 广播给所有已认证 WS 客户端（微信状态等全局事件）。 */
 const wsClients = new Set();
@@ -355,16 +363,55 @@ const routes = [
     if (!stat.isFile()) return { status: 400, json: { error: "不是文件" } };
     const ext = extname(target).toLowerCase();
     // Word 文档：docx 提取正文（zip 完整读取 ≤50MB）；老格式无转换工具，提示转新格式
+    if (ext === ".pptx") { // 句柄式读取：大 PPT（数百 MB）也只占十几 MB 内存
+      try {
+        const parsed = parsePptxFile(target, { openZip });
+        return { json: { name: rel.split("/").pop(), path: rel, size: stat.size, mtime: stat.mtime.toISOString(), mtimeMs: stat.mtimeMs, kind: "pptx", binary: false, truncated: false, content: "", slides: parsed.slides, slidesTruncated: parsed.truncated, totalSlides: parsed.totalSlides } };
+      } catch (error) {
+        return { json: { name: rel.split("/").pop(), path: rel, size: stat.size, mtime: stat.mtime.toISOString(), mtimeMs: stat.mtimeMs, kind: "pptx-broken", binary: false, truncated: false, content: `（pptx 解析失败：${error.message}）` } };
+      }
+    }
     if (ext === ".docx" && stat.size <= DOCX_MAX_BYTES) {
       try {
-        const text = extractDocxText(readFileSync(target));
-        return { json: { name: rel.split("/").pop(), path: rel, size: stat.size, mtime: stat.mtime.toISOString(), mtimeMs: stat.mtimeMs, kind: "docx", binary: false, truncated: false, content: text } };
+        const blocks = extractDocxBlocks(readFileSync(target));
+        return { json: { name: rel.split("/").pop(), path: rel, size: stat.size, mtime: stat.mtime.toISOString(), mtimeMs: stat.mtimeMs, kind: "docx", binary: false, truncated: false, content: "", blocks } };
       } catch (error) {
         return { json: { name: rel.split("/").pop(), path: rel, size: stat.size, mtime: stat.mtime.toISOString(), mtimeMs: stat.mtimeMs, kind: "docx-broken", binary: false, truncated: false, content: `（docx 解析失败：${error.message}）` } };
       }
     }
+    if (ext === ".xlsx" && stat.size <= DOCX_MAX_BYTES) {
+      try {
+        const parsed = parseXlsx(readFileSync(target));
+        return { json: { name: rel.split("/").pop(), path: rel, size: stat.size, mtime: stat.mtime.toISOString(), mtimeMs: stat.mtimeMs, kind: "xlsx", binary: false, truncated: false, content: "", sheets: parsed.sheets, rowLimit: parsed.rowLimit, colLimit: parsed.colLimit } };
+      } catch (error) {
+        // 不是真 zip：可能系统导出时把 HTML/XML 存成了 .xlsx
+        const buf = readFileSync(target);
+        const disguise = sniffDisguisedSheet(buf);
+        const detail =
+          disguise === "html"
+            ? "这个文件实际是 HTML 表格（部分系统“导出 Excel”就是这么做的），不是真正的 xlsx。可把它改名为 .html 预览，或用 Excel 另存为 .xlsx。"
+            : disguise === "xml"
+              ? "这个文件实际是 XML 表格（如 Excel 2003 XML），不是真正的 xlsx。可用 Excel 另存为 .xlsx。"
+              : `（xlsx 解析失败：${error.message}）`;
+        return { json: { name: rel.split("/").pop(), path: rel, size: stat.size, mtime: stat.mtime.toISOString(), mtimeMs: stat.mtimeMs, kind: "xlsx-broken", binary: false, truncated: false, disguisedAs: disguise || null, content: detail } };
+      }
+    }
+    if (ext === ".csv") {
+      const LIMIT = 5 * 1024 * 1024;
+      if (stat.size > LIMIT) {
+        return { json: { name: rel.split("/").pop(), path: rel, size: stat.size, mtime: stat.mtime.toISOString(), mtimeMs: stat.mtimeMs, kind: "csv", binary: false, truncated: true, content: "", sheets: [], rowLimit: 500, colLimit: 60 } };
+      }
+      const csv = parseCsv(readFileSync(target, "utf8"));
+      return { json: { name: rel.split("/").pop(), path: rel, size: stat.size, mtime: stat.mtime.toISOString(), mtimeMs: stat.mtimeMs, kind: "csv", binary: false, truncated: csv.truncated, content: "", sheets: [{ name: "CSV", rows: csv.rows, truncated: csv.truncated }], rowLimit: 500, colLimit: 60 } };
+    }
+    if (ext === ".pdf") {
+      // PDF 由浏览器原生阅读器渲染（见前端 iframe），这里只回元信息
+      return { json: { name: rel.split("/").pop(), path: rel, size: stat.size, mtime: stat.mtime.toISOString(), mtimeMs: stat.mtimeMs, kind: "pdf", binary: true, truncated: false, content: "" } };
+    }
     if (ext === ".doc" || ext === ".xls" || ext === ".ppt") {
-      return { json: { name: rel.split("/").pop(), path: rel, size: stat.size, mtime: stat.mtime.toISOString(), mtimeMs: stat.mtimeMs, kind: "legacy-office", binary: false, truncated: false, content: "" } };
+      const buf = readFileSync(target);
+      const disguise = sniffDisguisedSheet(buf);
+      return { json: { name: rel.split("/").pop(), path: rel, size: stat.size, mtime: stat.mtime.toISOString(), mtimeMs: stat.mtimeMs, kind: "legacy-office", binary: false, truncated: false, disguisedAs: disguise || null, content: "" } };
     }
     const READ_LIMIT = full ? 10 * 1024 * 1024 : 1024 * 1024; // 预览限读前 1MiB；编辑模式全量（≤10MiB）
     const toRead = Math.min(stat.size, READ_LIMIT);
@@ -824,6 +871,25 @@ const routes = [
     }
   }],
 
+  // ===== 终端能力探测（是否挂了 docker socket / 部署目录） =====
+  ["GET", "/api/terminal/capabilities", () => {
+    const hasSocket = existsSync("/var/run/docker.sock");
+    const hasDeployDir = existsSync("/host-docker");
+    return {
+      json: {
+        dockerSocket: hasSocket,
+        deployDir: hasDeployDir,
+        dockerCli: existsSync("/usr/local/bin/docker"),
+        workspaceRoot: WORKSPACE_ROOT,
+        // 能力说明给前端直接用，避免前后端文案漂移
+        canManageContainers: hasSocket && existsSync("/usr/local/bin/docker"),
+        hint: hasSocket
+          ? "已挂载 docker socket：可管理宿主机其他容器（docker ps / logs / restart / pull）"
+          : "未挂载 docker socket：终端仅能操作容器内文件；如需管理其他容器，参考 docker-compose.socket.yml",
+      },
+    };
+  }],
+
   // ===== 系统 / pi 更新 =====
 
   ["GET", "/api/system", async () => {
@@ -1072,6 +1138,45 @@ const server = createServer(async (req, res) => {
     return;
   }
 
+  // ===== Office 文档内嵌资源：/api/fs/zip-entry?project&path&entry=ppt/media/image1.png =====
+  // pptx/docx 里的图片存在 zip 内部，预览需要能把单条目当图片返回。
+  if (req.method === "GET" && path === "/api/fs/zip-entry") {
+    if (!auth.verifyToken(bearer(req) || url.searchParams.get("token"))) {
+      sendJson(res, 401, { error: "未认证" });
+      return;
+    }
+    const project = sessions.getProject(String(url.searchParams.get("project") || ""));
+    const rel = normalizeRelPath(url.searchParams.get("path"));
+    const entry = String(url.searchParams.get("entry") || "");
+    const target = project && rel ? safeProjectPath(project.path, rel) : null;
+    // entry 必须在包内的 media/ 下，拒绝路径穿越
+    if (!target || !entry || entry.includes("..") || !/^[\w./-]+\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(entry) || !/\/media\//.test(`/${entry}`)) {
+      sendJson(res, 400, { error: "非法条目" });
+      return;
+    }
+    try {
+      const stat = statSync(target);
+      if (!stat.isFile()) throw new Error("不可读");
+      // 句柄式读单个条目：350MB PPT 里取一张图不再整包载入
+      const zip = openZip(target);
+      let buf = null;
+      try {
+        buf = zip.read(entry);
+      } finally {
+        zip.close();
+      }
+      if (!buf) {
+        sendJson(res, 404, { error: "条目不存在" });
+        return;
+      }
+      res.writeHead(200, { "content-type": RAW_MIME[extname(entry).toLowerCase()] || "application/octet-stream", "content-length": buf.length, "cache-control": "no-cache" });
+      res.end(buf);
+    } catch (error) {
+      sendJson(res, 400, { error: error.message });
+    }
+    return;
+  }
+
   // ===== 原始字节流（图片/PDF 预览用 <img>/<iframe> 直连；token 走 query，浏览器 img 发不了 header） =====
   if (req.method === "GET" && path === "/api/fs/raw") {
     if (!auth.verifyToken(bearer(req) || url.searchParams.get("token"))) {
@@ -1213,7 +1318,10 @@ wss.on("connection", (ws) => {
         const { key, state } = await sessions.open(msg.projectId, msg.sessionFile || null, msg.name);
         const proc = sessions.get(key);
         const handler = (record) => {
-          if (ws.readyState === 1) ws.send(JSON.stringify({ type: "event", key, record }));
+          if (ws.readyState !== 1) return;
+          // 用进程当前 key（可能已由 new:* 迁移为会话文件），避免前端筛不到
+          const curKey = sessions.keyOf(proc) || key;
+          ws.send(JSON.stringify({ type: "event", key: curKey, record }));
         };
         proc.on("event", handler);
         subscriptions.set(key, { proc, handler });

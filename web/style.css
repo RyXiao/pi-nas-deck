@@ -97,7 +97,9 @@ pre code { background: transparent; padding: 0; }
 }
 
 /* ===== 布局 ===== */
-#main-view { display: flex; height: 100vh; }
+/* 高度用 dvh（随浏览器工具栏/软键盘动态变化）；100vh 在手机上含地址栏区域，
+   比可视区高，会把底部输入框顶出屏外——v0.5.7 修。保留 vh 兜旧内核。 */
+#main-view { display: flex; height: 100vh; height: 100dvh; overflow: hidden; }
 #sidebar {
   width: 260px;
   min-width: 260px;
@@ -113,7 +115,7 @@ pre code { background: transparent; padding: 0; }
 .header-actions { display: flex; gap: 2px; }
 .icon-btn.active { color: var(--accent); }
 .logo { font-weight: 700; }
-#content { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+#content { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 
 .list-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; margin-top: 8px; }
 .item {
@@ -137,6 +139,9 @@ pre code { background: transparent; padding: 0; }
 
 /* 项目 → 会话树 */
 #project-list > div + div { border-top: 1px solid var(--border); margin-top: 8px; padding-top: 6px; }
+/* 时间分组标题（今天/昨天/本周/更早） */
+.sess-bucket { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; padding: 8px 4px 2px; opacity: .8; }
+.sess-bucket:first-child { padding-top: 2px; }
 .proj-row { display: flex; align-items: center; gap: 4px; padding-left: 6px; }
 .proj-row .chevron {
   width: 16px;
@@ -153,7 +158,8 @@ pre code { background: transparent; padding: 0; }
 .proj-row:hover .add-sess { opacity: 1; }
 .proj-row .add-sess:hover { color: var(--accent); }
 .sess-group { margin-left: 14px; padding-left: 8px; border-left: 1px solid var(--border); display: flex; flex-direction: column; gap: 2px; }
-.sess-group .item { font-size: 13px; }
+.sess-group .item { font-size: 13px; padding: 6px 8px; }
+.sess-group .item .sub { font-size: 10px; opacity: .75; }
 .sess-group .item .name { color: var(--fg); }
 .sess-group .item.archived .name { color: var(--muted); font-style: italic; }
 .sess-group .item .tag { font-size: 10px; border: 1px solid var(--border); border-radius: 8px; padding: 0 5px; color: var(--muted); flex-shrink: 0; }
@@ -206,6 +212,10 @@ pre code { background: transparent; padding: 0; }
   word-break: break-word;
 }
 .msg.assistant .content { line-height: 1.65; word-break: break-word; }
+/* 助手轮次：左侧细强调线，让多轮对话有层次（对齐 PiDeck 扁平容器感） */
+.msg.assistant { position: relative; padding-left: 12px; }
+.msg.assistant::before { content: ""; position: absolute; left: 0; top: 2px; bottom: 2px; width: 2px; border-radius: 2px; background: var(--border); }
+.msg.assistant:hover::before { background: var(--accent); }
 /* 每轮结束后的分割元信息行（PiDeck 风格）：细分隔线 + 耗时/工具/tokens/改动文件/模型 */
 .turn-footer {
   max-width: 880px;
@@ -284,6 +294,7 @@ pre code { background: transparent; padding: 0; }
 
 #composer {
   padding: 14px 16px;
+  padding-bottom: calc(14px + env(safe-area-inset-bottom));
   border-top: 1px solid var(--border);
   max-width: 920px;
   width: 100%;
@@ -291,6 +302,7 @@ pre code { background: transparent; padding: 0; }
   display: flex;
   flex-direction: column;
   gap: 8px;
+  flex-shrink: 0; /* 永不被消息区挤掉：手机/Pad “输入框不见了”的根因之一 */
 }
 .composer-row { display: flex; gap: 8px; align-items: flex-end; }
 /* 输入框工具按钮：图标+文字标签，等高对齐，一眼认出功能 */
@@ -409,6 +421,12 @@ pre.log {
   max-height: 300px;
   font-size: 12px;
 }
+
+/* 右侧文件树拖拽手柄：贴在面板左缘，拖动改宽 / 双击复位 */
+#fs-resize { position: absolute; left: -3px; top: 0; bottom: 0; width: 6px; cursor: col-resize; z-index: 5; }
+#fs-resize:hover { background: linear-gradient(to right, transparent 40%, var(--accent) 40%, var(--accent) 60%, transparent 60%); }
+body.fs-resizing { cursor: col-resize; user-select: none; }
+/* 不要给 * 设 pointer-events:none：会吞掉双击（复位）事件 */
 
 /* ===== 文件树面板（屏幕右侧） / 文件预览 ===== */
 #fs-panel {
@@ -566,6 +584,8 @@ input.ask-other { width: 170px; flex: 0 0 auto; }
 .search-snippet { font-size: 12px; color: var(--muted); overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 mark { background: rgba(217,164,65,.25); color: #ffd76a; border-radius: 3px; padding: 0 2px; }
 .msg.flash { animation: flash-bg 2.5s ease-out; border-radius: var(--radius); }
+/* “已发送，等待模型响应”占位（避免发出去后看起来没反应） */
+.pending-hint { color: var(--muted); font-size: 13px; font-style: italic; padding: 4px 0; }
 @keyframes flash-bg { 0%, 55% { background: rgba(79,140,255,.16); } 100% { background: transparent; } }
 
 /* ===== 上传进度卡（右下角常驻） ===== */
@@ -613,6 +633,8 @@ mark { background: rgba(217,164,65,.25); color: #ffd76a; border-radius: 3px; pad
 #term-view { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 #term-header { padding: 10px 16px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
 #term-banner { padding: 6px 16px; background: rgba(217, 164, 65, .1); color: var(--warn); border-bottom: 1px solid var(--border); font-size: 12px; }
+#term-banner.term-cap-ok { background: rgba(76, 175, 125, .12); color: var(--ok); }
+#term-banner.term-cap-off { background: rgba(217, 164, 65, .1); color: var(--warn); }
 #term-output { flex: 1; overflow: auto; background: var(--code-bg); padding: 10px 14px; font-family: var(--mono); font-size: 12.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-all; }
 #term-output .term-out { color: var(--fg); }
 #term-output .term-err { color: var(--danger); }
@@ -620,6 +642,102 @@ mark { background: rgba(217,164,65,.25); color: #ffd76a; border-radius: 3px; pad
 #term-form { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--border); background: var(--bg2); }
 #term-form .term-prompt { color: var(--ok); font-family: var(--mono); }
 #term-input { flex: 1; font-family: var(--mono); font-size: 13px; }
+
+/* ===== 表格预览（xlsx / csv） ===== */
+.sheet-tabs { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 8px; }
+.sheet-tab { font-size: 12px; padding: 5px 12px; background: var(--bg3); border: 1px solid var(--border); border-radius: 6px; color: var(--muted); cursor: pointer; }
+.sheet-tab:hover { color: var(--fg); }
+.sheet-tab.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+.sheet-wrap { overflow: auto; max-height: 74vh; border: 1px solid var(--border); border-radius: var(--radius); }
+.sheet-table { border-collapse: collapse; font-size: 12.5px; font-family: var(--mono); }
+.sheet-table th, .sheet-table td { border: 1px solid var(--border); padding: 3px 8px; white-space: nowrap; max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
+.sheet-table thead th { position: sticky; top: 0; background: var(--bg3); color: var(--muted); font-weight: 500; z-index: 1; }
+.sheet-table td.rn, .sheet-table th.rn { position: sticky; left: 0; background: var(--bg3); color: var(--muted); text-align: right; z-index: 1; }
+.sheet-table thead th.rn { z-index: 2; }
+.sheet-table td.num { text-align: right; }
+.sheet-table tbody tr:hover td { background: rgba(79, 140, 255, .06); }
+
+
+/* ===== 底部动作面板 / 模型选择面板（移动端） ===== */
+#sheet-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, .45); z-index: 90; }
+.sheet {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 95;
+  background: var(--bg2);
+  border-top: 1px solid var(--border);
+  border-radius: 16px 16px 0 0;
+  padding: 10px 12px calc(14px + env(safe-area-inset-bottom));
+  box-shadow: 0 -8px 32px rgba(0, 0, 0, .45);
+  max-height: 70vh;
+  overflow-y: auto;
+  animation: sheet-up .18s ease;
+}
+@keyframes sheet-up { from { transform: translateY(100%); } to { transform: translateY(0); } }
+.sheet-title { font-size: 12px; color: var(--muted); padding: 6px 6px 10px; }
+.sheet-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 14px 10px;
+  font-size: 15px;
+  text-align: left;
+  color: var(--fg);
+  background: transparent;
+  border: none;
+  border-radius: 10px;
+}
+.sheet-item:active { background: var(--bg3); }
+.sheet-item span { font-size: 18px; }
+.model-option {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 12px 10px;
+  text-align: left;
+  background: transparent;
+  border: none;
+  border-radius: 10px;
+  color: var(--fg);
+}
+.model-option.active { background: var(--bg3); border: 1px solid var(--accent); }
+.model-option .mo-name { font-size: 14px; }
+.model-option .mo-prov { font-size: 11px; color: var(--muted); font-family: var(--mono); }
+
+/* 面板内预览：宽度不够时自动放宽，头部按钮紧凑化 */
+#fs-preview-host { flex: 1; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+#fs-preview-host #file-header { padding: 6px 8px; gap: 4px; flex-wrap: wrap; }
+#fs-preview-host #file-title { font-size: 12px; }
+#fs-preview-host #file-meta { display: none; }
+#fs-preview-host #file-header .icon-btn { padding: 4px 6px; font-size: 12px; }
+#fs-preview-host #file-content { padding: 10px; }
+#fs-preview-host #file-banner { padding: 6px 10px; font-size: 11px; }
+#fs-preview-host .sheet-wrap { max-height: none; }
+
+/* ===== Word / PowerPoint 预览 ===== */
+.docx-body { max-width: 100%; line-height: 1.7; font-size: 14px; }
+.docx-body h1 { font-size: 20px; margin: 14px 0 8px; }
+.docx-body h2 { font-size: 17px; margin: 12px 0 6px; }
+.docx-body h3 { font-size: 15px; margin: 10px 0 5px; }
+.docx-body h4, .docx-body h5, .docx-body h6 { font-size: 14px; margin: 8px 0 4px; }
+.docx-body p { margin: 6px 0; }
+.docx-gap { height: 8px; }
+.docx-table { margin: 8px 0; width: 100%; }
+.docx-table td { border: 1px solid var(--border); padding: 4px 8px; vertical-align: top; }
+.pptx-strip { margin-bottom: 8px; }
+.pptx-list { display: flex; flex-direction: column; gap: 10px; max-width: 900px; }
+.pptx-slide { border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg2); overflow: hidden; }
+.pptx-head { display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; background: var(--bg3); }
+.pptx-no { flex-shrink: 0; min-width: 22px; height: 22px; line-height: 22px; text-align: center; font-size: 11px; border-radius: 11px; background: var(--accent); color: #fff; }
+.pptx-title { font-weight: 600; font-size: 14px; line-height: 1.4; }
+.pptx-text { padding: 8px 12px; font-size: 13px; }
+.pptx-text p { margin: 3px 0; line-height: 1.55; }
+.pptx-media { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 12px 10px; }
+.pptx-media img { max-width: 46%; max-height: 180px; border-radius: 6px; background: var(--bg3); object-fit: contain; }
 
 /* ===== toast ===== */
 #toast {
@@ -652,10 +770,12 @@ mark { background: rgba(217,164,65,.25); color: #ffd76a; border-radius: 3px; pad
 .sched-day { width: 76px !important; flex: 0 0 auto; }
 .sched-time { width: 120px !important; flex: 0 0 auto; }
 
-/* ===== 移动端（≤768px）：顶栏 + 抽屉（对标千问/DeepSeek App） ===== */
+/* ===== 触屏布局（窄屏 或 触屏平板）：顶栏 + 抽屉（对标千问/DeepSeek App） =====
+   原断点只写 max-width:768px，导致小米 Pad 6S 竖屏（CSS 宽 ~1000px）落进桌面布局：
+   侧栏 260 + 文件树 280 挤占后输入框被压没。现把“触屏 + ≤1180px”也算进来。 */
 .mobile-only { display: none !important; }
 #welcome-new-btn { margin-top: 18px; font-size: 16px; padding: 12px 30px; }
-@media (max-width: 768px) {
+@media (max-width: 768px), (max-width: 1180px) and (pointer: coarse) {
   .mobile-only { display: flex !important; align-items: center; justify-content: center; }
   /* 顶栏：☰ 唤出抽屉 / 标题 / 📁 文件树 */
   #mobile-topbar {
@@ -699,14 +819,55 @@ mark { background: rgba(217,164,65,.25); color: #ffd76a; border-radius: 3px; pad
     animation: fs-slide-in .22s ease;
   }
   @keyframes fs-slide-in { from { transform: translateX(100%); } to { transform: translateX(0); } }
-  /* 为浮动按钮让出顶部条 */
-  /* 顶栏已在正常流内，无需额外让位 */
-  #chat-header { padding: 8px 12px; }
-  #messages { padding: 12px; }
-  #composer { padding: 10px; }
-  .composer-row { gap: 6px; }
-  #composer .composer-btn { padding: 8px 10px; font-size: 12px; }
-  #composer textarea { min-width: 0; }
+  /* ---- 移动端改为 App 形态（对标 DeepSeek/千问）----
+     ① 模型选择从会话头收进顶栏胶囊（否则下拉 + token 徽标会占满一行，
+        把用户消息挤成窄条——截图里就是这个症状）
+     ② 会话头默认隐藏，只在运行中显示「停止」行
+     ③ 输入区只留「＋ 输入框 发送」，附件/Skill/MCP 收进 ＋ 面板 */
+  #mobile-topbar { justify-content: flex-start; }
+  #mobile-title { flex: 1; text-align: left; padding-left: 2px; }
+  #mobile-model-btn {
+    display: flex !important;
+    align-items: center;
+    max-width: 42%;
+    padding: 4px 10px;
+    margin-right: 2px;
+    font-size: 11px;
+    color: var(--muted);
+    background: var(--bg3);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  #chat-header { display: none; padding: 6px 12px; }
+  #chat-view.streaming #chat-header { display: flex; }
+  #chat-header #model-select, #chat-header #context-badge { display: none !important; }
+  #messages { padding: 10px 12px 16px; }
+  .msg { margin-bottom: 14px; }
+  .msg .role { font-size: 10px; }
+  #composer { padding: 8px 10px calc(8px + env(safe-area-inset-bottom)); gap: 6px; }
+  #composer .composer-row { gap: 8px; align-items: flex-end; }
+  /* 三个工具按钮在移动端收进「＋」面板 */
+  #composer .composer-btn { display: none !important; }
+  #composer .composer-plus {
+    display: flex !important;
+    align-items: center;
+    justify-content: center;
+    width: 38px;
+    height: 38px;
+    flex-shrink: 0;
+    font-size: 20px;
+    line-height: 1;
+    color: var(--fg);
+    background: var(--bg3);
+    border: 1px solid var(--border);
+    border-radius: 50%;
+  }
+  /* 输入框 16px 防移动端聚焦缩放；自动增高、最大 40vh */
+  #composer textarea { min-width: 0; font-size: 16px; max-height: 40vh; padding: 9px 12px; border-radius: 18px; }
+  #composer #send-btn { flex-shrink: 0; border-radius: 18px; padding: 9px 16px; }
   #settings-tabs { flex-wrap: wrap; }
   .turn-footer { gap: 8px; margin-bottom: 8px; }
   #file-header { padding: 8px 10px; flex-wrap: wrap; }
